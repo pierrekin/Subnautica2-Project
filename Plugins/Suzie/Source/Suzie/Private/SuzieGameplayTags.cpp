@@ -107,6 +107,10 @@ public:
     }
 
 private:
+    // Un-hide FOutputDevice::Flush() so Linux clang's -Woverloaded-virtual does not error on the
+    // custom Flush(float) helper below, which is unrelated to the base virtual.
+    using FOutputDevice::Flush;
+
     bool Flush(float)
     {
         TArray<FString> TagsToWrite;
