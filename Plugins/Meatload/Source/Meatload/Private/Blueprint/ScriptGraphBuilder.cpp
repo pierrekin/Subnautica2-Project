@@ -482,7 +482,7 @@ namespace
 			if (Statement->IsCall() && Statement->Children.Num() >= 1)
 			{
 				const bool bCallsUber = Statement->Object == UberFunc
-					|| (Statement->Token == EX_LocalVirtualFunction || Statement->Token == EX_VirtualFunction) && Statement->Name == UberFunc->GetFName();
+					|| ((Statement->Token == EX_LocalVirtualFunction || Statement->Token == EX_VirtualFunction) && Statement->Name == UberFunc->GetFName());
 				if (bCallsUber && Statement->Children[0]->IsLiteral())
 				{
 					OutOffset = (int32)Statement->Children[0]->Int;

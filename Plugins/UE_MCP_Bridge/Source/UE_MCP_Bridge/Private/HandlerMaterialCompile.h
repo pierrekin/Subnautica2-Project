@@ -86,7 +86,7 @@ namespace MCPMaterialCompile
 		TArray<UMaterialInstance*> Children;
 		for (TObjectIterator<UMaterialInstance> It; It && Material; ++It)
 		{
-			if (*It && It->bHasStaticPermutationResource && It->IsChildOf(Material)) Children.Add(*It);
+			if (It->bHasStaticPermutationResource && It->IsChildOf(Material)) Children.Add(*It);
 		}
 		return Children;
 	}
