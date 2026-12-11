@@ -157,7 +157,11 @@ static FString GetRunUATPath()
 	}
 
 	const FString EngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+#if PLATFORM_WINDOWS
 	const FString Candidate = EngineDir / TEXT("Build/BatchFiles/RunUAT.bat");
+#else
+	const FString Candidate = EngineDir / TEXT("Build/BatchFiles/RunUAT.sh");
+#endif
 	if (FPaths::FileExists(Candidate)) return Candidate;
 
 	return FString();
@@ -254,6 +258,9 @@ static bool DownloadAndInstallUE4SS(const FString& GameDir)
 	const FString Url = TEXT("https://github.com/Subnautica2Modding/")
 		TEXT("Subnautica2-UE4SS/releases/latest/download/zDEV-UE4SS_SN2.zip");
 
+	int32 ExitCode = -1;
+	FString StdOut, StdErr;
+#if PLATFORM_WINDOWS
 	const FString PsCmd = FString::Printf(
 		TEXT("$ProgressPreference='SilentlyContinue';")
 		TEXT("Invoke-WebRequest -UseBasicParsing -Uri '%s' -OutFile '%s';")
@@ -263,10 +270,16 @@ static bool DownloadAndInstallUE4SS(const FString& GameDir)
 	const FString PsArgs = FString::Printf(
 		TEXT("-NoProfile -ExecutionPolicy Bypass -Command \"%s\""), *PsCmd);
 
-	int32 ExitCode = -1;
-	FString StdOut, StdErr;
 	const bool bRan = FPlatformProcess::ExecProcess(
 		TEXT("powershell.exe"), *PsArgs, &ExitCode, &StdOut, &StdErr);
+#else
+	const FString ShCmd = FString::Printf(
+		TEXT("curl -fsSL '%s' -o '%s' && unzip -qo '%s' -d '%s'"),
+		*Url, *ZipPath, *ZipPath, *Win64);
+	const FString ShArgs = FString::Printf(TEXT("-c \"%s\""), *ShCmd);
+	const bool bRan = FPlatformProcess::ExecProcess(
+		TEXT("/bin/sh"), *ShArgs, &ExitCode, &StdOut, &StdErr);
+#endif
 
 	if (!bRan || ExitCode != 0)
 	{
@@ -341,17 +354,23 @@ static bool CopyInstalledFile(const FString& Src, const FString& Dest, FString& 
 		return true;
 	}
 
-	// Fallback to cmd copy /Y
-	// bit nasty but does the job if fm can't do it
-	const FString CopyArgs = FString::Printf(
-		TEXT("/C copy /Y \"%s\" \"%s\" >nul"),
-		*NormalizedSrc, *NormalizedDest);
-
+	// Fallback to platform copy if IFileManager::Copy fails
 	int32 ExitCode = -1;
 	FString StdOut;
 	FString StdErr;
+#if PLATFORM_WINDOWS
+	const FString CopyArgs = FString::Printf(
+		TEXT("/C copy /Y \"%s\" \"%s\" >nul"),
+		*NormalizedSrc, *NormalizedDest);
 	const bool bRan = FPlatformProcess::ExecProcess(
 		TEXT("cmd.exe"), *CopyArgs, &ExitCode, &StdOut, &StdErr);
+#else
+	const FString CopyArgs = FString::Printf(
+		TEXT("-f \"%s\" \"%s\""),
+		*NormalizedSrc, *NormalizedDest);
+	const bool bRan = FPlatformProcess::ExecProcess(
+		TEXT("/bin/cp"), *CopyArgs, &ExitCode, &StdOut, &StdErr);
+#endif
 
 	if (bRan && ExitCode == 0)
 	{
@@ -440,7 +459,7 @@ void ModActions::CookAndInstallMod(const FString& ModName)
 	const FString RunUAT = GetRunUATPath();
 	if (RunUAT.IsEmpty())
 	{
-		ShowNotification(TEXT("RunUAT.bat not found. Check SN2 Mod Tools settings."), false);
+		ShowNotification(TEXT("RunUAT not found. Check SN2 Mod Tools settings."), false);
 		return;
 	}
 
