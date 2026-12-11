@@ -6,6 +6,7 @@
 *.xcodeproj
 *.xcworkspace
 *.sln
+/Makefile
 *.DotSettings.user
 *.suo
 *.opensdf
@@ -67,7 +68,7 @@ Plugins/**/Saved/*
 !Plugins/SN2ModLib/Content/*
 !Plugins/LocalCoopTesting/Content/*
 
-# Native FMOD DLLs are Firelight copyright. Copy from the official FMOD download via setup-fmod.ps1.
+# Native FMOD libraries are Firelight copyright. Copy from the official FMOD download via setup-fmod.ps1 / setup-fmod.sh.
 Plugins/FMODStudio/Binaries/Win64/fmod*.dll
 Plugins/FMODStudio/Binaries/Win64/fmod*.lib
 Plugins/FMODStudio/Binaries/Win64/resonanceaudio.dll
@@ -83,3 +84,10 @@ ue-mcp.local.yml
 /.claude/
 /.ue-mcp/
 /ue-mcp.yml
+# Prebuilt Linux editor binaries (matching the installed Linux engine)
+!Binaries/Linux/*.so
+!Plugins/*/Binaries/Linux/*.so
+Plugins/FMODStudio/Binaries/Linux/libfmod*.so
+Plugins/FMODStudio/Binaries/Linux/libresonanceaudio.so
+*.debug
+*.sym
