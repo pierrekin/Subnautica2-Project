@@ -137,6 +137,7 @@ private:
 
 	static void LaunchSubnautica2()
 	{
+#if PLATFORM_WINDOWS
 		const FString Args = TEXT("/C start \"\" \"steam://rungameid/1962700\"");
 		FPlatformProcess::CreateProc(
 			TEXT("cmd.exe"),
@@ -149,6 +150,9 @@ private:
 			nullptr,
 			nullptr,
 			nullptr);
+#else
+		FPlatformProcess::LaunchURL(TEXT("steam://rungameid/1962700"), nullptr, nullptr);
+#endif
 	}
 
 	TSharedRef<SWidget> BuildToolbarMenuWidget()
