@@ -694,6 +694,10 @@
 		{
 			"Name": "EnhancedInput",
 			"Enabled": true
+		},
+		{
+			"Name": "Shoehorn",
+			"Enabled": true
 		}
 	]
 }
