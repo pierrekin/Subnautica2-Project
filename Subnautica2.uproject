@@ -694,6 +694,10 @@
 		{
 			"Name": "Meatload",
 			"Enabled": true
+		},
+		{
+			"Name": "Shoehorn",
+			"Enabled": true
 		}
 	]
 }
