@@ -698,6 +698,10 @@
 		{
 			"Name": "Shoehorn",
 			"Enabled": true
+		},
+		{
+			"Name": "Takeout",
+			"Enabled": true
 		}
 	]
 }
