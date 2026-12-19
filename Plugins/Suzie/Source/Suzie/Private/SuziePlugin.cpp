@@ -1,7 +1,5 @@
 #include "SuziePlugin.h"
-#include "SuzieGameplayTags.h"
-#include "SuzieSchemaOverride.h"
-#include "SuzieCustomSerializers.h"
+#include "Misc/ConfigCacheIni.h"
 #include "Misc/FileHelper.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -12,6 +10,7 @@
 #include "UObject/ObjectMacros.h"
 #include "UObject/UnrealType.h"
 #include "UObject/PropertyPortFlags.h"
+#include <utility>
 #include "HAL/PlatformFileManager.h"
 #include "Editor/EditorEngine.h"
 #include "Framework/Commands/UICommandList.h"
@@ -22,8 +21,6 @@
 #include "UObject/UObjectAllocator.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/SparseDelegate.h"
-#include "Serialization/AsyncLoadingEvents.h"
-#include "Serialization/ArchiveReplaceObjectRef.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Engine/NetConnection.h"
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 3
@@ -31,6 +28,20 @@
 #endif
 
 DEFINE_LOG_CATEGORY(LogSuzie);
+
+FSuzieDelegates::FOnJmapProcessed FSuzieDelegates::OnJmapProcessed;
+FSimpleMulticastDelegate FSuzieDelegates::OnAllJmapsProcessed;
+FSuzieDelegates::FFindStructSerializer FSuzieDelegates::FindStructSerializer;
+
+static bool ShouldWidenPropertyAccess()
+{
+    bool bWiden = true;
+    if (GConfig)
+    {
+        GConfig->GetBool(TEXT("Suzie"), TEXT("bWidenPropertyAccess"), bWiden, GEditorIni);
+    }
+    return bWiden;
+}
 
 #define LOCTEXT_NAMESPACE "FSuziePluginModule"
 
@@ -40,29 +51,13 @@ void FSuziePluginModule::StartupModule()
 
     ProcessAllJsonClassDefinitions();
 
-    // Register our freshly generated /Script/ classes with the IoStore loader's global import store.
-    // The loader registered all script objects early in startup (before this PostEngineInit module
-    // ran), so cooked game packages reference our classes by a script-import hash the loader cannot
-    // yet resolve - opening such an asset fails with "Could not find class object". Re-running the
-    // registration is idempotent and additive (it only adds the new /Script/UWE* objects), and makes
-    // those hashes resolve so cooked content whose class is Suzie-generated can load.
-    NotifyRegistrationComplete();
-
-    // Must run while native tag registration is still open: DoneAddingNativeTags is bound to the
-    // OnPostEngineInit broadcast, which fires after PostEngineInit plugin modules load
-    FSuzieGameplayTags::Get().RegisterCollectedTags();
-    FSuzieGameplayTags::Get().StartMissingTagCollector();
-
-    // Activate game-accurate unversioned schemas for cooked content (no-op if nothing diverges)
-    FSuzieSchemaOverrides::Get().RegisterProvider();
+    // Still in startup, so listeners finish before later PostEngineInit modules load
+    FSuzieDelegates::OnAllJmapsProcessed.Broadcast();
 }
 
 void FSuziePluginModule::ShutdownModule()
 {
     UE_LOG(LogSuzie, Display, TEXT("Suzie plugin shutting down"));
-
-    FSuzieSchemaOverrides::Get().UnregisterProvider();
-    FSuzieGameplayTags::Get().StopMissingTagCollector();
 }
 
 void FSuziePluginModule::ProcessAllJsonClassDefinitions()
@@ -240,18 +235,12 @@ void FSuziePluginModule::CreateDynamicClassesForJsonObject(const TSharedPtr<FJso
         FinalizeClass(ClassGenerationContext, ClassPendingFinalization);
     }
 
-    // Harvest the game's per-class property order for unversioned schema overrides. This must
-    // happen after class generation so jmap property descriptors of native classes resolve their
-    // type references against already-created dynamic types.
-    FSuzieSchemaOverrides::Get().BuildFromJmap(*Objects,
+    // After class generation, so the jmap's property descriptors resolve against the types made above
+    FSuzieDelegates::OnJmapProcessed.Broadcast(*Objects,
         [this, &ClassGenerationContext](FFieldVariant Owner, const TSharedPtr<FJsonObject>& PropertyJson) -> FProperty*
         {
             return BuildProperty(ClassGenerationContext, Owner, PropertyJson);
         });
-
-    // Collect the game's gameplay tags from dumped GameplayTagsList instances (full dumps only);
-    // registration happens once after all files are processed
-    FSuzieGameplayTags::Get().CollectFromJmap(*Objects);
 }
 
 UPackage* FSuziePluginModule::FindOrCreatePackage(FDynamicClassGenerationContext& Context, const FString& PackageName)
@@ -304,8 +293,7 @@ UClass* FSuziePluginModule::FindOrCreateUnregisteredClass(FDynamicClassGeneratio
     // Meatloaf bug (commit d8179e8): UClass-derived native classes will produce Null super_struct, which will crash Suzie down the line
     // Attempt to recover by assuming UClass parent in this case for this class
     const FString ParentClassPath = ClassDefinition->GetStringField(TEXT("super_struct"));
-    // Only create the parent class here, it is constructed in FindOrCreateClass
-    UClass* ParentClass = ParentClassPath.IsEmpty() ? UClass::StaticClass() : FindOrCreateUnregisteredClass(Context, ParentClassPath);
+    UClass* ParentClass = ParentClassPath.IsEmpty() ? UClass::StaticClass() : FindOrCreateClass(Context, ParentClassPath);
     if (!ParentClass)
     {
         UE_LOG(LogSuzie, Warning, TEXT("Parent class not found: %s"), *ParentClassPath);
@@ -442,217 +430,225 @@ public:
 #endif
 };
 
-#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 7)
-// UE 5.7 replaced ICppStructOps' virtual functions with a "fake vtable" (FakeVPtr -> FStructOpsFakeVTable):
-// a capabilities block followed by plain function pointers that receive no 'this'. The engine only builds
-// these from compile-time templates, so for runtime-created structs we keep a fixed pool of slots. Each slot
-// owns its own fake vtable (with that struct's capabilities) and a set of template thunks that forward to the
-// slot's state object.
-namespace SuzieDynamicStructOps
-{
-    using namespace UE::CoreUObject::Private;
-
-    struct FState
-    {
-        UScriptStruct::ICppStructOps* ParentCppStructOps = nullptr;
-        UScriptStruct* DynamicStruct = nullptr;
-        int32 Size = 0;
-        int32 ParentInitializedSize = 0;
-        bool bHasDestructor = false;
-        SuzieCustomSerializers::FStructSerializeFn CustomSerializeFn = nullptr;
-
-        void Construct(void* Dest)
-        {
-            // Zero the entire buffer to ensure deterministic initialization regardless of prior memory content
-            FMemory::Memzero(Dest, Size);
-
-            // Call parent's constructor to initialize the vtable pointer
-            if (ParentCppStructOps && !ParentCppStructOps->HasZeroConstructor())
-            {
-                ParentCppStructOps->Construct(Dest);
-            }
-
-            // Initialize child properties that need non-zero construction
-            if (DynamicStruct)
-            {
-                for (FProperty* Property = DynamicStruct->PropertyLink; Property; Property = Property->PropertyLinkNext)
-                {
-                    if (!Property->IsInContainer(ParentInitializedSize) && !Property->HasAnyPropertyFlags(CPF_ZeroConstructor))
-                    {
-                        Property->InitializeValue_InContainer(Dest);
-                    }
-                }
-            }
-        }
-
-        void Destruct(void* Dest)
-        {
-            // Destroy child properties that need destruction
-            if (DynamicStruct)
-            {
-                for (FProperty* P = DynamicStruct->DestructorLink; P; P = P->DestructorLinkNext)
-                {
-                    if (!P->IsInContainer(ParentInitializedSize) && !P->HasAnyPropertyFlags(CPF_NoDestructor))
-                    {
-                        P->DestroyValue_InContainer(Dest);
-                    }
-                }
-            }
-            // Call parent's destructor for C++ cleanup (vtable, etc.)
-            if (ParentCppStructOps && ParentCppStructOps->HasDestructor())
-            {
-                ParentCppStructOps->Destruct(Dest);
-            }
-        }
-
-        // Route through the hand-written binary serializer when one is registered for this struct.
-        // Only the FArchive form is provided (HasStructuredSerializer stays false), so SerializeItem
-        // adapts structured archives to an FArchive for us. Returning false falls back to default.
-        bool Serialize(FArchive& Ar, void* Data)
-        {
-            return CustomSerializeFn ? CustomSerializeFn(Ar, Data, DynamicStruct) : false;
-        }
-    };
-
-    static constexpr int32 MaxSlots = 2048;
-
-    // Function pointers must follow the flag bit order: Construct, [ConstructForTests], Destruct, SerializeArchive
-    static constexpr EStructOpsFakeVTableFlags VTableFlags =
-        EStructOpsFakeVTableFlags::Construct
-#if !(UE_BUILD_TEST || UE_BUILD_SHIPPING)
-        | EStructOpsFakeVTableFlags::ConstructForTests
-#endif
-        | EStructOpsFakeVTableFlags::Destruct
-        | EStructOpsFakeVTableFlags::SerializeArchive;
-
-    struct alignas(void*) FSlotVTable
-    {
-        FStructOpsFakeVTable Header;
-        void (*Functions[4])();
-    };
-    static_assert(offsetof(FSlotVTable, Functions) == sizeof(FStructOpsFakeVTable), "function pointers must directly follow the fake vtable header");
-
-    static FState GStates[MaxSlots];
-    static FSlotVTable GVTables[MaxSlots];
-    static int32 GNumSlots = 0;
-    static FCriticalSection GSlotLock;
-
-    template <int32 N> static void ConstructThunk(void* Dest) { GStates[N].Construct(Dest); }
-    template <int32 N> static void DestructThunk(void* Dest) { GStates[N].Destruct(Dest); }
-    template <int32 N> static bool SerializeThunk(FArchive& Ar, void* Data, UStruct* DefaultsStruct, const void* Defaults) { return GStates[N].Serialize(Ar, Data); }
-
-    struct FThunks
-    {
-        void (*Construct)(void*);
-        void (*Destruct)(void*);
-        bool (*Serialize)(FArchive&, void*, UStruct*, const void*);
-    };
-
-    template <int32... Ns>
-    static const FThunks* MakeThunkTable(TIntegerSequence<int32, Ns...>)
-    {
-        static const FThunks Table[] = { { &ConstructThunk<Ns>, &DestructThunk<Ns>, &SerializeThunk<Ns> }... };
-        return Table;
-    }
-
-    static const FThunks* GetThunks()
-    {
-        static const FThunks* Table = MakeThunkTable(TMakeIntegerSequence<int32, MaxSlots>());
-        return Table;
-    }
-
-#ifdef _MSC_VER
-    #pragma warning(push)
-    #pragma warning(disable : 4191) // unsafe conversion between function pointer types
-#endif
-    // Returns the fake vtable for a newly allocated slot, or nullptr when the pool is exhausted
-    static const FStructOpsFakeVTable* AllocateVTable(const FState& InState)
-    {
-        FScopeLock Lock(&GSlotLock);
-        if (GNumSlots >= MaxSlots)
-        {
-            return nullptr;
-        }
-        const int32 Slot = GNumSlots++;
-        GStates[Slot] = InState;
-
-        FSlotVTable& VTable = GVTables[Slot];
-        VTable.Header.Flags = VTableFlags;
-        FMemory::Memzero(&VTable.Header.Capabilities, sizeof(VTable.Header.Capabilities));
-        VTable.Header.Capabilities.HasZeroConstructor = false;
-        VTable.Header.Capabilities.HasDestructor = InState.bHasDestructor;
-        VTable.Header.Capabilities.IsPlainOldData = false;
-        VTable.Header.Capabilities.HasNoopConstructor = false;
-        VTable.Header.Capabilities.HasSerializer = (InState.CustomSerializeFn != nullptr);
-
-        const FThunks& Thunks = GetThunks()[Slot];
-        int32 Index = 0;
-        VTable.Functions[Index++] = (void(*)())Thunks.Construct;
-#if !(UE_BUILD_TEST || UE_BUILD_SHIPPING)
-        VTable.Functions[Index++] = (void(*)())Thunks.Construct;
-#endif
-        VTable.Functions[Index++] = (void(*)())Thunks.Destruct;
-        VTable.Functions[Index++] = (void(*)())Thunks.Serialize;
-        return &VTable.Header;
-    }
-#ifdef _MSC_VER
-    #pragma warning(pop)
-#endif
-}
-
 // Synthetic CppStructOps for dynamic structs that inherit from native structs with CppStructOps (e.g. FTableRowBase).
 // Ensures proper vtable initialization when struct memory is allocated, preventing crashes on virtual function calls.
 // Without this, structs like DataTable row types that inherit from FTableRowBase would have a null vtable pointer,
 // causing crashes when the engine calls virtual methods like OnDataTableChanged().
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 7)
+
+// This interface is a "fake vtable": a flags word, a capabilities block and a trailing array of
+// plain function pointers, indexed by the number of set flags below each one's bit. None of those
+// pointers receives the ops object, so an operation has no way to reach the struct it belongs to,
+// which Construct and Destruct both need.
+//
+// Each slot below is a set of thunks instantiated at compile time under its own slot number.
+// A dynamic struct claims a slot and recovers its ops object from the registry through it.
+class FDynamicStructCppStructOps;
+
+namespace SuzieDynamicStructOps
+{
+    using EVTableFlags = UE::CoreUObject::Private::EStructOpsFakeVTableFlags;
+    using FFakeVTable = UE::CoreUObject::Private::FStructOpsFakeVTable;
+    using FCapabilities = UScriptStruct::ICppStructOps::FCapabilities;
+
+    // Bounds the number of dynamic structs that can carry their own ops.
+    static constexpr int32 MaxSlots = 1024;
+
+    int32 ClaimSlot(FDynamicStructCppStructOps* Ops);
+    const FFakeVTable* BuildVTable(int32 Slot, const FCapabilities& Caps, bool bWantSerializer);
+}
+
 class FDynamicStructCppStructOps : public UScriptStruct::ICppStructOps
 {
-public:
-    // Returns nullptr when the slot pool is exhausted; the struct then falls back to having no CppStructOps
-    static FDynamicStructCppStructOps* Create(int32 InSize, int32 InAlignment, UScriptStruct::ICppStructOps* InParentOps, UScriptStruct* InStruct, SuzieCustomSerializers::FStructSerializeFn InSerializeFn = nullptr)
-    {
-        SuzieDynamicStructOps::FState State;
-        State.ParentCppStructOps = InParentOps;
-        State.DynamicStruct = InStruct;
-        State.Size = InSize;
-        State.ParentInitializedSize = InParentOps ? InParentOps->GetSize() : 0;
-        State.CustomSerializeFn = InSerializeFn;
+    UScriptStruct::ICppStructOps* ParentCppStructOps;
+    UScriptStruct* DynamicStruct;
+    int32 ParentInitializedSize;
+    bool bHasDestructor;
+    // Optional hand-written binary serializer for game structs serialized natively in the cooked
+    // data (STRUCT_SerializeNative). When set, the capabilities report HasSerializer so
+    // PrepareCppStructOps flags the struct STRUCT_SerializeNative and SerializeItem routes
+    // through this instead of the tagged/unversioned property path. See FSuzieDelegates::FindStructSerializer.
+    FSuzieDelegates::FStructSerializeFn CustomSerializeFn;
 
+public:
+    FDynamicStructCppStructOps(int32 InSize, int32 InAlignment, UScriptStruct::ICppStructOps* InParentOps, UScriptStruct* InStruct, FSuzieDelegates::FStructSerializeFn InSerializeFn = nullptr)
+        : ICppStructOps(InSize, InAlignment)
+        , ParentCppStructOps(InParentOps)
+        , DynamicStruct(InStruct)
+        , ParentInitializedSize(InParentOps ? InParentOps->GetSize() : 0)
+        , bHasDestructor(false)
+        , CustomSerializeFn(InSerializeFn)
+    {
         // Destructor is needed if the parent needs destruction or if any child properties need destruction
-        State.bHasDestructor = InParentOps && InParentOps->HasDestructor();
-        if (!State.bHasDestructor && InStruct)
+        if (InParentOps && InParentOps->HasDestructor())
+        {
+            bHasDestructor = true;
+        }
+        if (!bHasDestructor && InStruct)
         {
             for (FProperty* P = InStruct->DestructorLink; P; P = P->DestructorLinkNext)
             {
-                if (!P->IsInContainer(State.ParentInitializedSize) && !P->HasAnyPropertyFlags(CPF_NoDestructor))
+                if (!P->IsInContainer(ParentInitializedSize) && !P->HasAnyPropertyFlags(CPF_NoDestructor))
                 {
-                    State.bHasDestructor = true;
+                    bHasDestructor = true;
                     break;
                 }
             }
         }
 
-        const UE::CoreUObject::Private::FStructOpsFakeVTable* VTable = SuzieDynamicStructOps::AllocateVTable(State);
-        if (!VTable)
-        {
-            UE_LOG(LogSuzie, Error, TEXT("Out of synthetic CppStructOps slots (%d); struct '%s' will have no CppStructOps"),
-                SuzieDynamicStructOps::MaxSlots, InStruct ? *InStruct->GetPathName() : TEXT("<null>"));
-            return nullptr;
-        }
-        return new FDynamicStructCppStructOps(InSize, InAlignment, VTable);
+        SuzieDynamicStructOps::FCapabilities Caps = {};
+        Caps.HasZeroConstructor = false;
+        Caps.HasDestructor = bHasDestructor;
+        Caps.IsPlainOldData = false;
+        Caps.HasNoopConstructor = false;
+        Caps.HasSerializer = (CustomSerializeFn != nullptr);
+
+        const int32 Slot = SuzieDynamicStructOps::ClaimSlot(this);
+        FakeVPtr = SuzieDynamicStructOps::BuildVTable(Slot, Caps, CustomSerializeFn != nullptr);
     }
 
-private:
-    FDynamicStructCppStructOps(int32 InSize, int32 InAlignment, const UE::CoreUObject::Private::FStructOpsFakeVTable* InVTable)
-        : ICppStructOps(InSize, InAlignment)
+    // Called through this struct's own thunks.
+    void DoConstruct(void* Dest)
     {
-        FakeVPtr = InVTable;
+        // Zero the entire buffer to ensure deterministic initialization regardless of prior memory content
+        FMemory::Memzero(Dest, GetSize());
+
+        // Call parent's constructor to initialize the vtable pointer
+        if (ParentCppStructOps && !ParentCppStructOps->HasZeroConstructor())
+        {
+            ParentCppStructOps->Construct(Dest);
+        }
+
+        // Initialize child properties that need non-zero construction
+        if (DynamicStruct)
+        {
+            for (FProperty* Property = DynamicStruct->PropertyLink; Property; Property = Property->PropertyLinkNext)
+            {
+                if (!Property->IsInContainer(ParentInitializedSize) && !Property->HasAnyPropertyFlags(CPF_ZeroConstructor))
+                {
+                    Property->InitializeValue_InContainer(Dest);
+                }
+            }
+        }
+    }
+
+    void DoDestruct(void* Dest)
+    {
+        // Destroy child properties that need destruction
+        if (DynamicStruct)
+        {
+            for (FProperty* P = DynamicStruct->DestructorLink; P; P = P->DestructorLinkNext)
+            {
+                if (!P->IsInContainer(ParentInitializedSize) && !P->HasAnyPropertyFlags(CPF_NoDestructor))
+                {
+                    P->DestroyValue_InContainer(Dest);
+                }
+            }
+        }
+        // Call parent's destructor for C++ cleanup (vtable, etc.)
+        if (ParentCppStructOps && ParentCppStructOps->HasDestructor())
+        {
+            ParentCppStructOps->Destruct(Dest);
+        }
+    }
+
+    bool DoSerialize(FArchive& Ar, void* Data, UStruct* DefaultsStruct, const void* Defaults)
+    {
+        return CustomSerializeFn ? CustomSerializeFn(Ar, Data, DynamicStruct) : false;
     }
 };
+
+namespace SuzieDynamicStructOps
+{
+    static FDynamicStructCppStructOps* GSlots[MaxSlots] = {};
+    static int32 GNumSlots = 0;
+
+    // Slots are claimed while classes are being generated, which happens on the game thread,
+    // so no locking is needed here.
+    int32 ClaimSlot(FDynamicStructCppStructOps* Ops)
+    {
+        if (GNumSlots >= MaxSlots)
+        {
+            UE_LOG(LogSuzie, Fatal,
+                TEXT("Ran out of dynamic struct ops slots (%d). Raise SuzieDynamicStructOps::MaxSlots."),
+                MaxSlots);
+            return 0;
+        }
+        const int32 Slot = GNumSlots++;
+        GSlots[Slot] = Ops;
+        return Slot;
+    }
+
+    template <int32 N> static void ConstructThunk(void* Address) { GSlots[N]->DoConstruct(Address); }
+    template <int32 N> static void DestructThunk(void* Address) { GSlots[N]->DoDestruct(Address); }
+    template <int32 N> static bool SerializeThunk(FArchive& Ar, void* Data, UStruct* DefaultsStruct, const void* Defaults)
+    {
+        return GSlots[N]->DoSerialize(Ar, Data, DefaultsStruct, Defaults);
+    }
+
+    // Every operation is stored as the same pointer type, as the engine's own table does, and
+    // cast back to its real signature on the way out.
+    using FAnyFn = void (*)();
+    struct FThunkTable { FAnyFn Fns[MaxSlots]; };
+
+    template <std::size_t... Is>
+    static FThunkTable MakeConstructThunks(std::index_sequence<Is...>)
+    {
+        return FThunkTable{ { reinterpret_cast<FAnyFn>(&ConstructThunk<static_cast<int32>(Is)>)... } };
+    }
+    template <std::size_t... Is>
+    static FThunkTable MakeDestructThunks(std::index_sequence<Is...>)
+    {
+        return FThunkTable{ { reinterpret_cast<FAnyFn>(&DestructThunk<static_cast<int32>(Is)>)... } };
+    }
+    template <std::size_t... Is>
+    static FThunkTable MakeSerializeThunks(std::index_sequence<Is...>)
+    {
+        return FThunkTable{ { reinterpret_cast<FAnyFn>(&SerializeThunk<static_cast<int32>(Is)>)... } };
+    }
+
+    static const FThunkTable GConstructThunks = MakeConstructThunks(std::make_index_sequence<MaxSlots>{});
+    static const FThunkTable GDestructThunks = MakeDestructThunks(std::make_index_sequence<MaxSlots>{});
+    static const FThunkTable GSerializeThunks = MakeSerializeThunks(std::make_index_sequence<MaxSlots>{});
+
+    // The engine reads this table as a header followed by one function pointer per set flag, in
+    // ascending flag order. It outlives the editor, like the ops object it belongs to, so it is
+    // never freed.
+    const FFakeVTable* BuildVTable(int32 Slot, const FCapabilities& Caps, bool bWantSerializer)
+    {
+        struct FEntry { EVTableFlags Flag; FAnyFn Fn; };
+        FEntry Entries[3];
+        int32 NumEntries = 0;
+
+        Entries[NumEntries++] = { EVTableFlags::Construct, GConstructThunks.Fns[Slot] };
+        Entries[NumEntries++] = { EVTableFlags::Destruct, GDestructThunks.Fns[Slot] };
+        if (bWantSerializer)
+        {
+            Entries[NumEntries++] = { EVTableFlags::SerializeArchive, GSerializeThunks.Fns[Slot] };
+        }
+
+        EVTableFlags Flags = EVTableFlags::None;
+        for (int32 Index = 0; Index < NumEntries; ++Index)
+        {
+            Flags |= Entries[Index].Flag;
+        }
+
+        void* Memory = FMemory::Malloc(sizeof(FFakeVTable) + NumEntries * sizeof(FAnyFn), alignof(FFakeVTable));
+        FFakeVTable* Table = static_cast<FFakeVTable*>(Memory);
+        Table->Flags = Flags;
+        Table->Capabilities = Caps;
+
+        FAnyFn* Functions = reinterpret_cast<FAnyFn*>(reinterpret_cast<uint8*>(Table) + sizeof(FFakeVTable));
+        for (int32 Index = 0; Index < NumEntries; ++Index)
+        {
+            Functions[Index] = Entries[Index].Fn;
+        }
+        return Table;
+    }
+}
+
 #else
-// Synthetic CppStructOps for dynamic structs that inherit from native structs with CppStructOps (e.g. FTableRowBase).
-// Ensures proper vtable initialization when struct memory is allocated, preventing crashes on virtual function calls.
-// Without this, structs like DataTable row types that inherit from FTableRowBase would have a null vtable pointer,
-// causing crashes when the engine calls virtual methods like OnDataTableChanged().
+
 class FDynamicStructCppStructOps : public UScriptStruct::ICppStructOps
 {
     UScriptStruct::ICppStructOps* ParentCppStructOps;
@@ -662,11 +658,11 @@ class FDynamicStructCppStructOps : public UScriptStruct::ICppStructOps
     // Optional hand-written binary serializer for game structs serialized natively in the cooked data
     // (STRUCT_SerializeNative). When set, GetCapabilities reports HasSerializer so PrepareCppStructOps
     // flags the struct STRUCT_SerializeNative and SerializeItem routes through this instead of the
-    // tagged/unversioned property path. See SuzieCustomSerializers.
-    SuzieCustomSerializers::FStructSerializeFn CustomSerializeFn;
+    // tagged/unversioned property path. See FSuzieDelegates::FindStructSerializer.
+    FSuzieDelegates::FStructSerializeFn CustomSerializeFn;
 
 public:
-    FDynamicStructCppStructOps(int32 InSize, int32 InAlignment, UScriptStruct::ICppStructOps* InParentOps, UScriptStruct* InStruct, SuzieCustomSerializers::FStructSerializeFn InSerializeFn = nullptr)
+    FDynamicStructCppStructOps(int32 InSize, int32 InAlignment, UScriptStruct::ICppStructOps* InParentOps, UScriptStruct* InStruct, FSuzieDelegates::FStructSerializeFn InSerializeFn = nullptr)
         : ICppStructOps(InSize, InAlignment)
         , ParentCppStructOps(InParentOps)
         , DynamicStruct(InStruct)
@@ -927,9 +923,11 @@ UClass* FSuziePluginModule::FindOrCreateClass(FDynamicClassGenerationContext& Co
     const TArray<TSharedPtr<FJsonValue>>& Properties = ClassDefinition->GetArrayField(TEXT("properties"));
     for (const TSharedPtr<FJsonValue>& PropertyDescriptor : Properties)
     {
-        // We want all properties to be editable and blueprint assignable. Blueprint visibility is
-        // conditionally widened in BuildProperty based on the property type and CPF_Edit/CPF_EditConst flags.
-        const EPropertyFlags ExtraPropertyFlags = CPF_Edit | CPF_BlueprintAssignable;
+        // Widen properties to be editable and blueprint assignable unless opted out via [Suzie] bWidenPropertyAccess=False.
+        // Blueprint visibility is conditionally widened in BuildProperty based on pin type support and CPF_EditConst.
+        const EPropertyFlags ExtraPropertyFlags = ShouldWidenPropertyAccess()
+            ? (CPF_Edit | CPF_BlueprintAssignable)
+            : CPF_None;
         if (FProperty* CreatedProperty = AddPropertyToStruct(Context, NewClass, PropertyDescriptor->AsObject(), ExtraPropertyFlags))
         {
             // Because this is a native class, we have to link the property offset manually here rather than expecting StaticLink to do it for us
@@ -961,23 +959,6 @@ UClass* FSuziePluginModule::FindOrCreateClass(FDynamicClassGenerationContext& Co
         if (ChildObject && ChildObject->GetStringField(TEXT("type")) == TEXT("Function"))
         {
             AddFunctionToClass(Context, NewClass, ChildPath);
-        }
-    }
-
-    // Add implemented interfaces, so interface functions can be found and ImplementsInterface works.
-    // Only dynamic interfaces: native ones have C++ thunks that need an interface address we can't provide
-    const TArray<TSharedPtr<FJsonValue>>* InterfaceDefinitions = nullptr;
-    if (ClassDefinition->TryGetArrayField(TEXT("interfaces"), InterfaceDefinitions))
-    {
-        for (const TSharedPtr<FJsonValue>& InterfaceDefinitionValue : *InterfaceDefinitions)
-        {
-            const FString InterfaceClassPath = InterfaceDefinitionValue->AsObject()->GetStringField(TEXT("class"));
-            UClass* InterfaceClass = FindOrCreateClass(Context, InterfaceClassPath);
-            if (InterfaceClass && DynamicClassConstructionData.Contains(InterfaceClass) && !NewClass->ImplementsInterface(InterfaceClass))
-            {
-                // Implemented by K2 so native interface casts return null instead of a bogus address
-                NewClass->Interfaces.Emplace(InterfaceClass, 0, true);
-            }
         }
     }
 
@@ -1062,6 +1043,8 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
     static const TArray<TPair<FString, EStructFlags>> StructFlagNameLookup = {
         {TEXT("STRUCT_Atomic"), STRUCT_Atomic},
         {TEXT("STRUCT_Immutable"), STRUCT_Immutable},
+        // Computed at compile time, so the engine never sets it on Suzie's structs
+        {TEXT("STRUCT_HasInstancedReference"), STRUCT_HasInstancedReference},
     };
 
     // Convert struct flag names to the struct flags bitmask
@@ -1078,9 +1061,11 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
     TArray<TSharedPtr<FJsonValue>> Properties = StructDefinition->GetArrayField(TEXT("properties"));
     for (const TSharedPtr<FJsonValue>& PropertyDescriptor : Properties)
     {
-        // We want all properties to be editable and blueprint assignable. Blueprint visibility is
-        // conditionally widened in BuildProperty based on the property type and CPF_Edit/CPF_EditConst flags.
-        const EPropertyFlags ExtraPropertyFlags = CPF_Edit | CPF_BlueprintAssignable;
+        // Widen properties to be editable and blueprint assignable unless opted out via [Suzie] bWidenPropertyAccess=False.
+        // Blueprint visibility is conditionally widened in BuildProperty based on pin type support and CPF_EditConst.
+        const EPropertyFlags ExtraPropertyFlags = ShouldWidenPropertyAccess()
+            ? (CPF_Edit | CPF_BlueprintAssignable)
+            : CPF_None;
         AddPropertyToStruct(Context, NewStruct, PropertyDescriptor->AsObject(), ExtraPropertyFlags);
     }
     
@@ -1098,12 +1083,13 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
         NewStruct->MinAlignment = 1;
         NewStruct->SetPropertiesSize(1);
     }
+    
 
     // If an ancestor struct has CppStructOps (e.g. FTableRowBase with virtual functions and a vtable pointer),
     // we need to create synthetic CppStructOps for this dynamic struct. Without this, the vtable pointer at offset 0
     // would never be initialized, causing crashes when the engine calls virtual methods like OnDataTableChanged().
     UScriptStruct::ICppStructOps* AncestorCppStructOps = FindNearestAncestorCppStructOps(NewStruct);
-    SuzieCustomSerializers::FStructSerializeFn CustomSerializeFn = SuzieCustomSerializers::FindStructSerializer(StructPath);
+    FSuzieDelegates::FStructSerializeFn CustomSerializeFn = FSuzieDelegates::FindStructSerializer.IsBound() ? FSuzieDelegates::FindStructSerializer.Execute(StructPath) : nullptr;
     if (AncestorCppStructOps || CustomSerializeFn)
     {
         // Ensure PropertiesSize is aligned so that GetStructureSize() == PropertiesSize
@@ -1115,16 +1101,6 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
         }
 
         FTopLevelAssetPath StructAssetPath(Package->GetFName(), *ObjectName);
-#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 7)
-        UScriptStruct::DeferCppStructOps(StructAssetPath,
-            FDynamicStructCppStructOps::Create(
-                NewStruct->GetPropertiesSize(),
-                NewStruct->GetMinAlignment(),
-                AncestorCppStructOps,
-                NewStruct,
-                CustomSerializeFn
-            ));
-#else
         UScriptStruct::DeferCppStructOps(StructAssetPath,
             new FDynamicStructCppStructOps(
                 NewStruct->GetPropertiesSize(),
@@ -1133,7 +1109,6 @@ UScriptStruct* FSuziePluginModule::FindOrCreateScriptStruct(FDynamicClassGenerat
                 NewStruct,
                 CustomSerializeFn
             ));
-#endif
 
         // Reset and re-prepare so PrepareCppStructOps picks up our deferred synthetic CppStructOps
         // (and, when CustomSerializeFn is set, flags the struct STRUCT_SerializeNative so the engine
@@ -1222,6 +1197,8 @@ UEnum* FSuziePluginModule::FindOrCreateEnum(FDynamicClassGenerationContext& Cont
 
 UFunction* FSuziePluginModule::FindOrCreateFunction(FDynamicClassGenerationContext& Context, const FString& FunctionPath)
 {
+    if (FunctionPath.IsEmpty()) return nullptr;
+
     // Check if the function already exists
     if (UFunction* ExistingFunction = FindObject<UFunction>(nullptr, *FunctionPath))
     {
@@ -1661,11 +1638,7 @@ FProperty* FSuziePluginModule::BuildProperty(FDynamicClassGenerationContext& Con
         }
     }
 
-    // Access widening: forcefully widen editor-visible properties to blueprint-visible when the type supports it.
-    // This ensures as many properties as possible are accessible in blueprints without requiring explicit tagging.
-    // CPF_EditConst properties become read-only in blueprints; CPF_Edit properties become read-write.
-    // Properties already exposed keep their own access: VisibleAnywhere + BlueprintReadWrite stays writable
-    if (IsPropertyTypeBlueprintSupported(NewProperty) && !NewProperty->HasAnyPropertyFlags(CPF_BlueprintVisible))
+    if (ShouldWidenPropertyAccess() && IsPropertyTypeBlueprintSupported(NewProperty))
     {
         if (NewProperty->HasAnyPropertyFlags(CPF_EditConst))
         {
@@ -1959,43 +1932,6 @@ struct FObjectInitializerAccessStub
     bool bCopyTransientsFromClassDefaults;
 };
 
-// Same as FObjectInitializer::InitProperties for one default subobject and its nested default subobjects.
-// ArchetypeToObject maps everything under the archetype to our counterpart (or null) so no reference is left pointing into the archetype
-static void CopyDefaultSubobjectValuesFromArchetype(UObject* Subobject, UObject* SubobjectArchetype, const TMap<UObject*, UObject*>& ArchetypeToObject)
-{
-    for (FProperty* Property = SubobjectArchetype->GetClass()->PropertyLink; Property; Property = Property->PropertyLinkNext)
-    {
-        if (Property->HasAnyPropertyFlags(CPF_Transient)) continue;
-
-        // Raw value pointers, not the _InContainer accessors, so native setters (e.g. SetWaterMeshOverride) aren't run on the CDO
-        if (const FObjectPropertyBase* ObjectProperty = CastField<FObjectPropertyBase>(Property); ObjectProperty && Property->ArrayDim == 1)
-        {
-            UObject* Value = ObjectProperty->GetObjectPropertyValue(ObjectProperty->ContainerPtrToValuePtr<void>(SubobjectArchetype));
-            if (UObject* const* Counterpart = Value ? ArchetypeToObject.Find(Value) : nullptr)
-            {
-                Value = *Counterpart;
-            }
-            ObjectProperty->SetObjectPropertyValue(ObjectProperty->ContainerPtrToValuePtr<void>(Subobject), Value);
-            continue;
-        }
-        Property->CopyCompleteValue_InContainer(Subobject, SubobjectArchetype);
-    }
-
-    // Containers (e.g. a mover component's MovementModes map) were copied as is; point their references at our objects
-    FArchiveReplaceObjectRef<UObject> ReplaceArchetypeRefs(Subobject, ArchetypeToObject, EArchiveReplaceObjectFlags::IgnoreOuterRef | EArchiveReplaceObjectFlags::IgnoreArchetypeRef);
-
-    TArray<UObject*> NestedSubobjects;
-    GetObjectsWithOuter(Subobject, NestedSubobjects, false);
-    for (UObject* NestedSubobject : NestedSubobjects)
-    {
-        UObject* NestedArchetype = NestedSubobject->HasAnyFlags(RF_DefaultSubObject) ? SubobjectArchetype->GetDefaultSubobjectByName(NestedSubobject->GetFName()) : nullptr;
-        if (NestedArchetype && NestedSubobject->IsA(NestedArchetype->GetClass()))
-        {
-            CopyDefaultSubobjectValuesFromArchetype(NestedSubobject, NestedArchetype, ArchetypeToObject);
-        }
-    }
-}
-
 void FSuziePluginModule::PolymorphicClassConstructorInvocationHelper(const FObjectInitializer& ObjectInitializer)
 {
     const UClass* NativeParentClass = GetNativeParentClassForDynamicClass(ObjectInitializer.GetClass());
@@ -2005,54 +1941,8 @@ void FSuziePluginModule::PolymorphicClassConstructorInvocationHelper(const FObje
     const FDynamicClassConstructionData* TopLevelClassConstructionData = DynamicClassConstructionData.Find(TopLevelDynamicClass);
     checkf(TopLevelClassConstructionData, TEXT("Failed to find dynamic class construction data for dynamic class %s"), *TopLevelDynamicClass->GetPathName());
 
-    // Run logic necessary for the top level dynamic class object. That includes setting up defautl subobject overrides and the active archetype to use for property copying
-    {
-        // If no explicit archetype has been provided for this object construction, or archetype is a CDO of the current class, set it to the default object archetype instead
-        // This will ensure that correct property values are copied from the CDO for all object properties and subobjects are created using correct templates and not their CDO values
-        // This has to be done before we call the parent constructor and create any default subobjects
-        //
-        // Only redirect when the object being constructed is exactly the top level dynamic class. 
-        // The DefaultObjectArchetype is an instance sized to TopLevelDynamicClass; if the object is a more-derived class
-        // FObjectInitializer::InitProperties walks the derived class's property list and copies each property out of this smaller parent-sized archetype. 
-        // Properties the subclass adds live past the end of the archetype's allocation, so the engine reads out of bounds - which
-        // corrupts non-trivially-constructed values and crashes. 
-        // For derived classes we leave the engine's natural archetype (the derived class's own CDO) in place,
-        // which is full-sized and already carries the correct inherited + Blueprint-added defaults.
-        if ((ObjectInitializer.GetArchetype() == nullptr || ObjectInitializer.GetArchetype() == ObjectInitializer.GetClass()->ClassDefaultObject)
-            && TopLevelClassConstructionData->DefaultObjectArchetype
-            && TopLevelDynamicClass == ObjectInitializer.GetClass())
-        {
-            FObjectInitializerAccessStub* ObjectInitializerAccess = reinterpret_cast<FObjectInitializerAccessStub*>(&ObjectInitializer.Get());
-            ObjectInitializerAccess->ObjectArchetype = TopLevelClassConstructionData->DefaultObjectArchetype;
-            ObjectInitializerAccess->bCopyTransientsFromClassDefaults = true; // we want to copy the transient property values from archetype as well
-        }
-        
-        // Before we execute the class constructor of our parent native class, apply overrides to subobject types that the parent class might create
-        for (const FDynamicObjectConstructionData& SubobjectConstructionData : TopLevelClassConstructionData->DefaultSubobjects)
-        {
-            // ReSharper disable once CppExpressionWithoutSideEffects
-            ObjectInitializer.SetDefaultSubobjectClass(SubobjectConstructionData.ObjectName, SubobjectConstructionData.ObjectClass);
-        }
-        // Disable creation of certain subobjects that this class does not want to have
-        for (const FName& DisabledSubobjectName : TopLevelClassConstructionData->SuppressedDefaultSubobjects)
-        {
-            // ReSharper disable once CppExpressionWithoutSideEffects
-            ObjectInitializer.DoNotCreateDefaultSubobject(DisabledSubobjectName);
-        }
-        
-        // Also apply overrides for nested subobject types. These are very rare but should be handled regardless
-        // TODO: We do not handle disabled nested default subobjects currently. Case is extremely rare and nested subobjects are extremely rare themselves, so this can be revised later
-        for (const FNestedDefaultSubobjectOverrideData& SubobjectOverrideData : TopLevelClassConstructionData->DefaultSubobjectOverrides)
-        {
-            // ReSharper disable once CppExpressionWithoutSideEffects
-            ObjectInitializer.SetNestedDefaultSubobjectClass(SubobjectOverrideData.SubobjectPath, SubobjectOverrideData.OverridenClass);
-        }
-    }
-    
-    // Run the constructor for that parent native class now to get an initialized object of the parent class type and parent default subobjects
-    NativeParentClass->ClassConstructor(ObjectInitializer);
-
     // Gather all dynamic classes that contribute to the object being constructed, starting at the top level one
+    // We need this list BEFORE applying subobject overrides to handle the entire hierarchy
     TArray<const UClass*, TInlineAllocator<8>> DynamicClassHierarchyTree;
     const UClass* CurrentDynamicClass = TopLevelDynamicClass;
     while (CurrentDynamicClass->ClassConstructor == &FSuziePluginModule::PolymorphicClassConstructorInvocationHelper)
@@ -2061,50 +1951,82 @@ void FSuziePluginModule::PolymorphicClassConstructorInvocationHelper(const FObje
         CurrentDynamicClass = CurrentDynamicClass->GetSuperClass();
     }
 
+    // Run logic necessary for the top level dynamic class object. That includes setting up default subobject overrides and the active archetype to use for property copying
+    {
+        // If no explicit archetype has been provided for this object construction, or archetype is a CDO of the current class, set it to the default object archetype instead
+        // This will ensure that correct property values are copied from the CDO for all object properties and subobjects are created using correct templates and not their CDO values
+        // This has to be done before we call the parent constructor and create any default subobjects
+        //
+        // Only redirect when the object being constructed is exactly the top level dynamic class.
+        // The DefaultObjectArchetype is an instance sized to TopLevelDynamicClass; if the object is a more-derived class,
+        // FObjectInitializer::InitProperties walks the derived class's property list and reads out of bounds past the
+        // parent-sized archetype. For derived classes we leave the derived class's own full-sized CDO in place.
+        if ((ObjectInitializer.GetArchetype() == nullptr || ObjectInitializer.GetArchetype() == ObjectInitializer.GetClass()->ClassDefaultObject)
+            && TopLevelClassConstructionData->DefaultObjectArchetype
+            && TopLevelDynamicClass == ObjectInitializer.GetClass())
+        {
+            FObjectInitializerAccessStub* ObjectInitializerAccess = reinterpret_cast<FObjectInitializerAccessStub*>(&ObjectInitializer.Get());
+            ObjectInitializerAccess->ObjectArchetype = TopLevelClassConstructionData->DefaultObjectArchetype;
+            ObjectInitializerAccess->bCopyTransientsFromClassDefaults = true; // we want to copy the transient property values from archetype as well
+        }
+
+        // Collect subobject overrides from the ENTIRE dynamic class hierarchy, not just the top-level class.
+        // Child class overrides take precedence over parent class definitions, so we iterate from parent to child
+        // and let later entries overwrite earlier ones.
+        TMap<FName, UClass*> FinalSubobjectClasses;
+        TSet<FName> AllSuppressedSubobjects;
+        TArray<FNestedDefaultSubobjectOverrideData> AllNestedOverrides;
+
+        // Iterate from furthest parent to top-level class (reverse order)
+        for (int32 i = DynamicClassHierarchyTree.Num() - 1; i >= 0; i--)
+        {
+            const FDynamicClassConstructionData* ClassConstructionData = DynamicClassConstructionData.Find(DynamicClassHierarchyTree[i]);
+            if (ClassConstructionData)
+            {
+                // Collect subobject classes - child overrides parent
+                for (const FDynamicObjectConstructionData& SubobjectData : ClassConstructionData->DefaultSubobjects)
+                {
+                    FinalSubobjectClasses.Add(SubobjectData.ObjectName, SubobjectData.ObjectClass);
+                }
+                // Collect suppressed subobjects
+                for (const FName& SuppressedName : ClassConstructionData->SuppressedDefaultSubobjects)
+                {
+                    AllSuppressedSubobjects.Add(SuppressedName);
+                }
+                // Collect nested overrides
+                AllNestedOverrides.Append(ClassConstructionData->DefaultSubobjectOverrides);
+            }
+        }
+
+        // Apply all subobject class overrides before running any constructor
+        for (const auto& [SubobjectName, SubobjectClass] : FinalSubobjectClasses)
+        {
+            // ReSharper disable once CppExpressionWithoutSideEffects
+            ObjectInitializer.SetDefaultSubobjectClass(SubobjectName, SubobjectClass);
+        }
+
+        // Disable creation of certain subobjects that any class in the hierarchy does not want to have
+        for (const FName& DisabledSubobjectName : AllSuppressedSubobjects)
+        {
+            // ReSharper disable once CppExpressionWithoutSideEffects
+            ObjectInitializer.DoNotCreateDefaultSubobject(DisabledSubobjectName);
+        }
+
+        // Apply overrides for nested subobject types
+        for (const FNestedDefaultSubobjectOverrideData& SubobjectOverrideData : AllNestedOverrides)
+        {
+            // ReSharper disable once CppExpressionWithoutSideEffects
+            ObjectInitializer.SetNestedDefaultSubobjectClass(SubobjectOverrideData.SubobjectPath, SubobjectOverrideData.OverridenClass);
+        }
+    }
+
+    // Run the constructor for that parent native class now to get an initialized object of the parent class type and parent default subobjects
+    NativeParentClass->ClassConstructor(ObjectInitializer);
+
     // Run constructors for each dynamic class in reverse order, e.g. from the furthest parent to the top level class
     for (int32 i = DynamicClassHierarchyTree.Num() - 1; i >= 0; i--)
     {
         ExecutePolymorphicClassConstructorFrameForDynamicClass(ObjectInitializer, DynamicClassHierarchyTree[i]);
-    }
-
-    // The engine doesn't copy default subobject values from the archetype when constructing a CDO (native constructors set them instead),
-    // so a blueprint CDO of a dynamic class gets class defaults (e.g. RootComponent Mobility). Copy them from the dynamic parent CDO's subobjects
-    UObject* Object = ObjectInitializer.GetObj();
-    UObject* Archetype = ObjectInitializer.GetArchetype();
-    if (Object->HasAnyFlags(RF_ClassDefaultObject) && Archetype && Archetype->HasAnyFlags(RF_ClassDefaultObject)
-        && DynamicClassConstructionData.Contains(Archetype->GetClass()))
-    {
-        // Map every object under the archetype (sibling components, nested movement modes, ...) to ours at the same path, or null
-        TArray<UObject*> ArchetypeObjects;
-        GetObjectsWithOuter(Archetype, ArchetypeObjects, true);
-        TMap<UObject*, UObject*> ArchetypeToObject;
-        for (UObject* ArchetypeObject : ArchetypeObjects)
-        {
-            TArray<FName, TInlineAllocator<4>> RelativePath;
-            for (const UObject* Current = ArchetypeObject; Current && Current != Archetype; Current = Current->GetOuter())
-            {
-                RelativePath.Insert(Current->GetFName(), 0);
-            }
-            UObject* Counterpart = Object;
-            for (int32 i = 0; Counterpart && i < RelativePath.Num(); i++)
-            {
-                Counterpart = StaticFindObjectFast(UObject::StaticClass(), Counterpart, RelativePath[i]);
-            }
-            ArchetypeToObject.Add(ArchetypeObject, Counterpart);
-        }
-
-        // Snapshot first: the hash can't be modified while iterating it
-        TArray<UObject*> Subobjects;
-        GetObjectsWithOuter(Object, Subobjects, false);
-        for (UObject* Subobject : Subobjects)
-        {
-            if (!Subobject->HasAnyFlags(RF_DefaultSubObject)) continue;
-
-            UObject* SubobjectArchetype = Archetype->GetDefaultSubobjectByName(Subobject->GetFName());
-            if (!SubobjectArchetype || !Subobject->IsA(SubobjectArchetype->GetClass())) continue;
-
-            CopyDefaultSubobjectValuesFromArchetype(Subobject, SubobjectArchetype, ArchetypeToObject);
-        }
     }
 }
 
@@ -2119,32 +2041,19 @@ void FSuziePluginModule::ExecutePolymorphicClassConstructorFrameForDynamicClass(
     {
         Property->InitializeValue_InContainer(ObjectInitializer.GetObj());
     }
-    
+
     // Create missing default subobjects for this dynamic class type
+    // NOTE: We check by NAME only (using UObject::StaticClass()), not by specific class type.
+    // This is because a child class in the hierarchy may have overridden the subobject's class type,
+    // and the subobject will have been created with the overridden type (via SetDefaultSubobjectClass).
+    // If we checked by the original class type, we wouldn't find it and would try to create a duplicate.
     for (const FDynamicObjectConstructionData& SubobjectConstructionData : ClassConstructionData->DefaultSubobjects)
     {
-        if (StaticFindObjectFast(SubobjectConstructionData.ObjectClass, ObjectInitializer.GetObj(), SubobjectConstructionData.ObjectName) == nullptr)
+        if (StaticFindObjectFast(UObject::StaticClass(), ObjectInitializer.GetObj(), SubobjectConstructionData.ObjectName) == nullptr)
         {
             ObjectInitializer.CreateDefaultSubobject(ObjectInitializer.GetObj(),
                 SubobjectConstructionData.ObjectName, UObject::StaticClass(), SubobjectConstructionData.ObjectClass,
                 true, EnumHasAnyFlags(SubobjectConstructionData.ObjectFlags, RF_Transient));
-        }
-    }
-
-    // Create missing nested default subobjects (e.g. a mover component's movement modes made by the owning actor's native constructor).
-    // Entries are in parent-first order, so each one's outer has already been created
-    for (const FNestedDefaultSubobjectOverrideData& NestedSubobjectData : ClassConstructionData->DefaultSubobjectOverrides)
-    {
-        UObject* Outer = ObjectInitializer.GetObj();
-        for (int32 i = 0; Outer && i < NestedSubobjectData.SubobjectPath.Num() - 1; i++)
-        {
-            Outer = StaticFindObjectFast(UObject::StaticClass(), Outer, NestedSubobjectData.SubobjectPath[i]);
-        }
-        const FName ObjectName = NestedSubobjectData.SubobjectPath.Last();
-        if (Outer && StaticFindObjectFast(UObject::StaticClass(), Outer, ObjectName) == nullptr)
-        {
-            ObjectInitializer.CreateDefaultSubobject(Outer, ObjectName, UObject::StaticClass(), NestedSubobjectData.OverridenClass,
-                true, EnumHasAnyFlags(NestedSubobjectData.ObjectFlags, RF_Transient));
         }
     }
 }
@@ -2170,7 +2079,7 @@ void FSuziePluginModule::CollectNestedDefaultSubobjectTypeOverrides(FDynamicClas
     SubobjectNameStack.Add(ObjectConstructionData.ObjectName);
     if (SubobjectNameStack.Num() > 1)
     {
-        OutSubobjectOverrideData.Add({SubobjectNameStack, ObjectConstructionData.ObjectClass, ObjectConstructionData.ObjectFlags});
+        OutSubobjectOverrideData.Add({SubobjectNameStack, ObjectConstructionData.ObjectClass});
     }
 
     // Iterate over children and collect nested default subobject overrides for them
@@ -2297,11 +2206,9 @@ void FSuziePluginModule::FinalizeClass(FDynamicClassGenerationContext& Context, 
 
     // Create an archetype by duplicating the CDO. We will use that archetype instead of CDO for priming the instances with correct values
     // Do not create archetypes for NetConnection-derived classes, they have faulty shutdown logic leading to a crash on exit
-    // Do not create archetypes for GameInstance-derived classes, EndPlayMap iterates all UGameInstance objects and calls
-    // MarkAsGarbage on them which asserts !IsRooted(), but our archetypes are rooted via AddToRoot to prevent GC
-    // Do not create archetypes for WaterBody-derived classes: PostDuplicate on UWaterBodyComponent calls UpdateWaterBody->OnUpdateBody
-    // which calls RegisterComponent on dynamically-created collision components. RegisterComponent requires a valid world,
-    // but the archetype actor is not part of any world, triggering an ensure failure.
+    // Do not create archetypes for GameInstance-derived classes: EndPlayMap calls MarkAsGarbage on all UGameInstance objects,
+    // which asserts !IsRooted(), while our archetypes are rooted via AddToRoot.
+    // Do not create archetypes for WaterBody-derived classes: PostDuplicate calls RegisterComponent without a valid world.
     static const UClass* WaterBodyClass = FindObject<UClass>(nullptr, TEXT("/Script/Water.WaterBody"));
     const bool bIsWaterBodyClass = WaterBodyClass && Class->IsChildOf(WaterBodyClass);
     if (!Class->IsChildOf<UNetConnection>() && !Class->IsChildOf<UGameInstance>() && !bIsWaterBodyClass)
